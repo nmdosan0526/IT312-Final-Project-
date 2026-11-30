@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets and local databases (R13): NEVER commit these
+.env
+*.db
+*.sqlite
+*.sqlite3
+
+# Runtime output
+logs/*
+!logs/.gitkeep
+archive/*
+!archive/.gitkeep
+data/*
+!data/.gitkeep
+
+# Starter material kept local only
+STARTER_README.md
+starter_extras/
+
+# Editor
+.vscode/
