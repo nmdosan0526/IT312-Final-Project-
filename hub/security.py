@@ -1,10 +1,11 @@
-"""Security layer for the DNSC e-Clearance Hub (R11, R12, R16).
+"""Security layer for the DNSC e-Clearance Hub (R11, R12, R14, R16).
 
 Contents:
   * PBKDF2-HMAC-SHA256 password hashing with a random salt (R12)
   * login, token issue, token check, token revoke (R12)
   * role checks: 401 for no/invalid token, 403 for wrong role (R12)
   * student ID validation (R11) and masking (R16)
+  * manifest verification: HMAC-SHA256 + SHA-256 + anti-replay nonce (R14)
 
 Rules this file follows:
   * Passwords and raw tokens are never logged, printed, or stored.
@@ -14,10 +15,12 @@ Rules this file follows:
 import functools
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from hub import db  # importing db also loads .env
 
@@ -236,3 +239,188 @@ def mask_ids_in_text(text):
     if text is None:
         return ""
     return _ID_IN_TEXT_RE.sub(lambda m: mask_student_id(m.group(0)), str(text))
+
+
+# ====================================================================
+# MANIFEST VERIFICATION (R14)  -- new in Step 2.3
+# ====================================================================
+#
+# Order of checks in verify_manifest():
+#   1. manifest file exists, is small, is valid JSON, has exactly the right keys/types
+#   2. manifest["file"] equals the real file name
+#   3. HMAC-SHA256 signature is valid (hmac.compare_digest)
+#   4. SHA-256 of the RAW BYTES of the data file equals manifest["sha256"]
+#   5. nonce has not been used before (read-only check)
+# Step 6 (record count after parsing) is check_record_count(), called by the importer.
+# The nonce is WRITTEN only by claim_nonce(), inside the import transaction, after success.
+
+MANIFEST_SUFFIX = ".manifest.json"
+MANIFEST_REQUIRED_KEYS = ("file", "source", "sha256", "record_count", "created_at", "nonce", "signature")
+ALLOWED_SOURCES = ("accounting", "library")
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_DATA_BYTES = 10 * 1024 * 1024
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_NONCE_RE = re.compile(r"[0-9a-f]{16,64}")
+
+
+class ManifestError(Exception):
+    """A file must be rejected. `code` is a short machine-readable reason for the log."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def manifest_path_for(data_path):
+    """The manifest sits next to the data file: <name>.manifest.json"""
+    return str(data_path) + MANIFEST_SUFFIX
+
+
+def hmac_key():
+    """The manifest signing key from HUB_HMAC_KEY (.env). Refuses empty or placeholder values."""
+    key = os.environ.get("HUB_HMAC_KEY", "")
+    if not key:
+        raise RuntimeError("HUB_HMAC_KEY is not set. Add it to your local .env file.")
+    if key.startswith("change-me"):
+        raise RuntimeError("HUB_HMAC_KEY is still the placeholder from .env.example. Put the real key in .env.")
+    return key.encode("utf-8")
+
+
+def canonical_manifest_bytes(manifest):
+    """The exact bytes that are signed: manifest without 'signature', sorted keys, no spaces."""
+    body = {k: v for k, v in manifest.items() if k != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def compute_signature(manifest, key):
+    """HMAC-SHA256 hex digest over the canonical manifest bytes. `key` is bytes."""
+    return hmac.new(key, canonical_manifest_bytes(manifest), hashlib.sha256).hexdigest()
+
+
+def sha256_hex(data):
+    """SHA-256 of raw bytes. No text decoding, so line endings are never normalized."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_manifest(manifest_path):
+    """Read and parse the manifest JSON. Raises ManifestError on any problem."""
+    path = Path(manifest_path)
+    try:
+        if path.stat().st_size > MAX_MANIFEST_BYTES:
+            raise ManifestError("MANIFEST_BAD_JSON", "manifest file is too large")
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ManifestError("MANIFEST_MISSING", f"manifest not found: {path.name}")
+    except OSError:
+        raise ManifestError("MANIFEST_MISSING", f"manifest cannot be read: {path.name}")
+    except UnicodeDecodeError:
+        raise ManifestError("MANIFEST_BAD_JSON", "manifest is not valid UTF-8 text")
+    try:
+        manifest = json.loads(text)
+    except ValueError:
+        raise ManifestError("MANIFEST_BAD_JSON", "manifest is not valid JSON")
+    if not isinstance(manifest, dict):
+        raise ManifestError("MANIFEST_BAD_JSON", "manifest must be a JSON object")
+    return manifest
+
+
+def validate_manifest_fields(manifest):
+    """Check 1: exactly the required keys, each with the right type and shape."""
+    problems = []
+    missing = [k for k in MANIFEST_REQUIRED_KEYS if k not in manifest]
+    unknown = sorted(set(manifest) - set(MANIFEST_REQUIRED_KEYS))
+    if missing:
+        problems.append("missing keys: " + ", ".join(missing))
+    if unknown:
+        problems.append("unknown keys: " + ", ".join(str(k) for k in unknown))
+    if problems:
+        raise ManifestError("MANIFEST_KEYS", "; ".join(problems))
+
+    if not isinstance(manifest["file"], str) or manifest["file"] == "":
+        problems.append("file must be a non-empty string")
+    if manifest["source"] not in ALLOWED_SOURCES:
+        problems.append("source must be one of: " + ", ".join(ALLOWED_SOURCES))
+    if not isinstance(manifest["sha256"], str) or _SHA256_RE.fullmatch(manifest["sha256"]) is None:
+        problems.append("sha256 must be 64 lowercase hex characters")
+    count = manifest["record_count"]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        problems.append("record_count must be a whole number >= 0")
+    created = manifest["created_at"]
+    if not isinstance(created, str):
+        problems.append("created_at must be an ISO date-time string")
+    else:
+        try:
+            datetime.fromisoformat(created)
+        except ValueError:
+            problems.append("created_at is not a valid ISO date-time")
+    if not isinstance(manifest["nonce"], str) or _NONCE_RE.fullmatch(manifest["nonce"]) is None:
+        problems.append("nonce must be 16-64 lowercase hex characters")
+    if not isinstance(manifest["signature"], str) or _SHA256_RE.fullmatch(manifest["signature"]) is None:
+        problems.append("signature must be 64 lowercase hex characters")
+    if problems:
+        raise ManifestError("MANIFEST_KEYS", "; ".join(problems))
+
+
+def verify_manifest(conn, data_path, key=None, expected_source=None):
+    """Run checks 1-5 on a drop-folder file. Returns (manifest, data_bytes) on success.
+
+    The importer must parse `data_bytes` (the exact bytes that were hashed), never re-open
+    the file. Raises ManifestError (with .code) when the file must be rejected.
+    This function only READS the nonce table. Call claim_nonce() after a successful import.
+    """
+    data_path = Path(data_path)
+    manifest = load_manifest(manifest_path_for(data_path))
+    validate_manifest_fields(manifest)                                   # check 1
+
+    if manifest["file"] != data_path.name:                               # check 2
+        raise ManifestError(
+            "FILENAME_MISMATCH",
+            f"manifest is for '{manifest['file']}' but the file is '{data_path.name}'")
+
+    if key is None:
+        key = hmac_key()
+    elif isinstance(key, str):
+        key = key.encode("utf-8")
+    expected_sig = compute_signature(manifest, key)                      # check 3
+    if not hmac.compare_digest(expected_sig.encode("ascii"), manifest["signature"].encode("ascii")):
+        raise ManifestError("BAD_SIGNATURE", "manifest signature is invalid (wrong key or manifest edited)")
+
+    try:                                                                 # read the data ONCE
+        if data_path.stat().st_size > MAX_DATA_BYTES:
+            raise ManifestError("DATA_TOO_LARGE", "data file is larger than the allowed limit")
+        data = data_path.read_bytes()
+    except FileNotFoundError:
+        raise ManifestError("DATA_MISSING", f"data file not found: {data_path.name}")
+    except OSError:
+        raise ManifestError("DATA_MISSING", f"data file cannot be read: {data_path.name}")
+
+    actual_hash = sha256_hex(data)                                       # check 4
+    if not hmac.compare_digest(actual_hash.encode("ascii"), manifest["sha256"].encode("ascii")):
+        raise ManifestError("HASH_MISMATCH", "file was altered after signing (SHA-256 mismatch)")
+
+    if expected_source is not None and manifest["source"] != expected_source:
+        raise ManifestError(
+            "SOURCE_MISMATCH",
+            f"expected source '{expected_source}' but manifest says '{manifest['source']}'")
+
+    if db.is_nonce_used(conn, manifest["nonce"]):                        # check 5
+        raise ManifestError("REPLAY", "nonce was already used: this file was imported before (replay)")
+
+    return manifest, data
+
+
+def check_record_count(manifest, actual_count):
+    """Check 6: after parsing, the number of records must equal the signed record_count."""
+    if actual_count != manifest["record_count"]:
+        raise ManifestError(
+            "COUNT_MISMATCH",
+            f"manifest says {manifest['record_count']} records but {actual_count} were parsed")
+
+
+def claim_nonce(conn, manifest):
+    """Write the nonce. Call INSIDE the import transaction, after the import succeeded.
+    Raises ManifestError('REPLAY') if someone else claimed it first, so the caller rolls back."""
+    if not db.record_nonce(conn, manifest["nonce"], manifest["source"], manifest["file"]):
+        raise ManifestError("REPLAY", "nonce was already used: this file was imported before (replay)")
