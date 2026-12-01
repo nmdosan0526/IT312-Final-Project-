@@ -1,9 +1,10 @@
-"""Flask app for the DNSC e-Clearance Hub REST API (R5, R6, R7, R11, R12, R13, R16).
+"""Flask app for the DNSC e-Clearance Hub REST API (R5, R6, R7, R10, R11, R12, R13, R16).
 
 Step 5.1a: app factory, one error format, body limit, JSON field checks, role
 decorator, GET /health, POST /auth/login, POST /auth/logout.
 Step 5.1b: GET clearance, POST holds, POST release, GET imports.
 Step 5.1c: GET deadline, POST sync/registrar.
+Step 5.2:  GET exports/clearance, GET exports/rejects (CSV or JSON, IDs masked).
 
 Data-flow rule: clients reach data ONLY through this API. All SQL stays in hub/db.py.
 Only /deadline and /sync/registrar talk to the outside world.
@@ -16,13 +17,13 @@ import threading
 import time
 from datetime import date
 
-from flask import Blueprint, Flask, current_app, g, jsonify, request
+from flask import Blueprint, Flask, Response, current_app, g, jsonify, request
 from werkzeug.exceptions import HTTPException, MethodNotAllowed
 
 from clients.holidays_client import (MAX_WORKING_DAYS, HolidayCalendar, HolidaysClient,
                                      HolidaysError, calculate_deadline, parse_date)
 from clients.registrar_client import RegistrarClient, RegistrarError
-from hub import clearance, db, registrar_sync, security
+from hub import clearance, db, registrar_sync, reports, security
 from hub.ratelimit import FailureLimiter
 
 API_PREFIX = "/api/v1"
@@ -142,6 +143,17 @@ def query_int(name, default, low, high):
     return number
 
 
+def query_choice(name, allowed, default=None):
+    """Query parameter that must be exactly one of `allowed` (allow-list, R11, D115).
+    Returns `default` when the parameter is absent."""
+    values = request.args.getlist(name)
+    if not values:
+        return default
+    if len(values) > 1 or values[0] not in allowed:
+        raise ApiError(400, "BAD_PARAM", f"{name} must be one of: " + ", ".join(allowed))
+    return values[0]
+
+
 def check_student_id(student_id):
     if not security.is_valid_student_id(student_id):
         raise ApiError(400, "INVALID_STUDENT_ID", "student ID must look like 2025-12345")
@@ -181,6 +193,18 @@ def import_run_to_dict(row):
         "records_rejected": row["records_rejected"],
         "message": None if message is None else security.mask_ids_in_text(message),
     }
+
+
+def export_response(fmt, name, columns, records, extra=None):
+    """CSV download or JSON document for a list of flat, already-masked records (R10, D120)."""
+    if fmt == "csv":
+        response = Response(reports.to_csv(columns, records), mimetype="text/csv")
+        response.headers["Content-Disposition"] = f'attachment; filename="{name}_{reports.report_stamp()}.csv"'
+        return response
+    payload = {"generated_at": db.now_iso(), "count": len(records)}
+    payload.update(extra or {})
+    payload["rows"] = records
+    return jsonify(payload)
 
 
 def make_budgeted_sleep(total_seconds, sleeper=time.sleep):
@@ -344,6 +368,41 @@ def list_imports():
     limit = query_int("limit", IMPORTS_DEFAULT_LIMIT, 1, IMPORTS_MAX_LIMIT)
     runs = [import_run_to_dict(row) for row in db.list_import_runs(get_db(), limit)]
     return jsonify({"count": len(runs), "imports": runs})
+
+
+# ----------------------------------------------------------------- exports
+
+@api.get("/exports/clearance")
+@require_roles("staff")
+def export_clearance():
+    """Clearance report for all students, CSV or JSON, IDs masked (R10, R16, D115-D117)."""
+    check_query_params(("format", "overall", "program"))
+    fmt = query_choice("format", reports.EXPORT_FORMATS, "json")
+    overall = query_choice("overall", clearance.OVERALL_VALUES)
+    program = query_choice("program", db.PROGRAMS)
+
+    results = clearance.compute_all(get_db())
+    records = [reports.clearance_record(r) for r in results
+               if (overall is None or r["overall"] == overall)
+               and (program is None or r["program_code"] == program)]
+    return export_response(fmt, "clearance", reports.CLEARANCE_COLUMNS, records,
+                           {"filters": {"overall": overall, "program": program}})
+
+
+@api.get("/exports/rejects")
+@require_roles("staff")
+def export_rejects():
+    """Reject log of the newest import runs, CSV or JSON, IDs masked (R9, R10, R16, D121)."""
+    check_query_params(("format", "runs"))
+    fmt = query_choice("format", reports.EXPORT_FORMATS, "json")
+    runs = query_int("runs", IMPORTS_DEFAULT_LIMIT, 1, IMPORTS_MAX_LIMIT)
+
+    conn = get_db()
+    records = []
+    for run in db.list_import_runs(conn, runs):          # newest run first
+        for rej in db.list_rejects(conn, run["id"]):
+            records.append(reports.reject_record(run, rej))
+    return export_response(fmt, "rejects", reports.REJECT_COLUMNS, records, {"runs_considered": runs})
 
 
 # ---------------------------------------------------------------- deadline
