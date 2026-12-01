@@ -1,19 +1,21 @@
-"""Flask app for the DNSC e-Clearance Hub REST API (R7, R11, R12, R13).
+"""Flask app for the DNSC e-Clearance Hub REST API (R7, R11, R12, R13, R16).
 
-Step 5.1a contains: app factory, one error format, body limit, JSON field
-checks, role decorator, GET /health, POST /auth/login, POST /auth/logout.
-Business endpoints (clearance, holds, sync, deadline, imports) come in 5.1b.
+Step 5.1a: app factory, one error format, body limit, JSON field checks, role
+decorator, GET /health, POST /auth/login, POST /auth/logout.
+Step 5.1b: GET clearance, POST holds, POST release, GET imports.
+Step 5.1c (next): GET deadline, POST sync/registrar.
 
 Data-flow rule: clients reach data ONLY through this API. All SQL stays in hub/db.py.
 """
 import functools
 import os
+import re
 import sqlite3
 
 from flask import Blueprint, Flask, current_app, g, jsonify, request
 from werkzeug.exceptions import HTTPException, MethodNotAllowed
 
-from hub import db, security
+from hub import clearance, db, security
 from hub.ratelimit import FailureLimiter
 
 API_PREFIX = "/api/v1"
@@ -23,6 +25,13 @@ LOGIN_MAX_FAILURES_PER_USER = 5
 LOGIN_MAX_FAILURES_PER_IP = 20
 MAX_USERNAME_LENGTH = 64
 MAX_PASSWORD_LENGTH = 200
+
+MIN_HOLD_REASON_LENGTH = 3          # D100
+MAX_HOLD_REASON_LENGTH = 200
+HOLD_ID_RE = re.compile(r"[0-9]{1,9}")   # D103
+QUERY_INT_RE = re.compile(r"[0-9]{1,6}")
+IMPORTS_DEFAULT_LIMIT = 20          # D104
+IMPORTS_MAX_LIMIT = 100
 
 _HTTP_ERRORS = {
     400: ("BAD_REQUEST", "bad request"),
@@ -97,8 +106,71 @@ def read_json_object(allowed, required=()):
     return data
 
 
+def check_query_params(allowed):
+    """Reject any query parameter that is not in the allow-list (R11, D104)."""
+    unknown = sorted(str(key)[:40] for key in request.args if key not in allowed)
+    if unknown:
+        raise ApiError(400, "UNKNOWN_PARAM", "unknown query parameter(s): " + ", ".join(unknown[:5]))
+
+
+def query_int(name, default, low, high):
+    """Strict whole-number query parameter: digits only, given once, within low..high."""
+    values = request.args.getlist(name)
+    if not values:
+        return default
+    if len(values) > 1 or QUERY_INT_RE.fullmatch(values[0]) is None:
+        raise ApiError(400, "BAD_PARAM", f"{name} must be one whole number")
+    number = int(values[0])
+    if not low <= number <= high:
+        raise ApiError(400, "BAD_PARAM", f"{name} must be between {low} and {high}")
+    return number
+
+
+def check_student_id(student_id):
+    if not security.is_valid_student_id(student_id):
+        raise ApiError(400, "INVALID_STUDENT_ID", "student ID must look like 2025-12345")
+
+
+def parse_hold_id(text):
+    if HOLD_ID_RE.fullmatch(text) is None:
+        raise ApiError(400, "INVALID_HOLD_ID", "hold id must be a whole number")
+    return int(text)
+
+
+def hold_to_dict(row):
+    """Public view of a hold. No user ids are shown (D102)."""
+    return {
+        "hold_id": row["id"],
+        "student_id": row["student_id"],
+        "office": row["office"],
+        "reason": row["reason"],
+        "placed_at": row["placed_at"],
+        "released_at": row["released_at"],
+        "active": row["released_at"] is None,
+    }
+
+
+def import_run_to_dict(row):
+    """Public view of an import run. Free text goes through ID masking (R16, D104)."""
+    message = row["message"]
+    return {
+        "id": row["id"],
+        "source": row["source"],
+        "file_name": security.mask_ids_in_text(row["file_name"]),
+        "status": row["status"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "records_total": row["records_total"],
+        "records_accepted": row["records_accepted"],
+        "records_rejected": row["records_rejected"],
+        "message": None if message is None else security.mask_ids_in_text(message),
+    }
+
+
 api = Blueprint("api", __name__)
 
+
+# ------------------------------------------------------------ health, auth
 
 @api.get("/health")
 def health():
@@ -149,6 +221,79 @@ def logout():
     token = security.parse_bearer(request.headers.get("Authorization"))
     security.revoke_token(get_db(), token)
     return "", 204
+
+
+# --------------------------------------------------------------- clearance
+
+@api.get("/students/<student_id>/clearance")
+@require_roles("student", "staff")
+def student_clearance(student_id):
+    # Order matters (D87): 401 -> role -> 403 not yours -> 400 bad format -> 404 unknown.
+    if not security.can_access_student(g.user, student_id):
+        raise ApiError(403, "FORBIDDEN", "you may view only your own clearance")
+    check_student_id(student_id)
+    result = clearance.compute_overall(get_db(), student_id)
+    if result is None:
+        raise ApiError(404, "STUDENT_NOT_FOUND", "no such student")
+    return jsonify(result)   # full ID: the caller is the owner or staff (D99)
+
+
+# ------------------------------------------------------------------- holds
+
+@api.post("/students/<student_id>/holds")
+@require_roles("staff")
+def create_hold(student_id):
+    check_student_id(student_id)
+    data = read_json_object(("office", "reason"), ("office", "reason"))
+    office, reason = data["office"], data["reason"]
+    if not isinstance(office, str) or office not in db.OFFICES:
+        raise ApiError(400, "BAD_FIELD", "office must be one of: " + ", ".join(db.OFFICES))
+    if not isinstance(reason, str):
+        raise ApiError(400, "BAD_FIELD", "reason must be text")
+    reason = reason.strip()
+    if not MIN_HOLD_REASON_LENGTH <= len(reason) <= MAX_HOLD_REASON_LENGTH or not reason.isprintable():
+        raise ApiError(400, "BAD_FIELD",
+                       f"reason must be {MIN_HOLD_REASON_LENGTH}-{MAX_HOLD_REASON_LENGTH} "
+                       "printable characters (no line breaks)")
+
+    conn = get_db()
+    if not db.student_exists(conn, student_id):
+        raise ApiError(404, "STUDENT_NOT_FOUND", "no such student")
+    for hold in db.list_active_holds(conn, student_id):
+        if hold["office"] == office and hold["reason"] == reason:
+            raise ApiError(409, "DUPLICATE_HOLD", "the same hold is already active for this student")
+
+    with conn:
+        hold_id = db.add_hold(conn, student_id, office, reason, g.user["id"])
+    return jsonify(hold_to_dict(db.get_hold(conn, hold_id))), 201
+
+
+@api.post("/holds/<hold_id>/release")
+@require_roles("staff")
+def release_hold_view(hold_id):
+    hold_id = parse_hold_id(hold_id)
+    conn = get_db()
+    hold = db.get_hold(conn, hold_id)
+    if hold is None:
+        raise ApiError(404, "HOLD_NOT_FOUND", "no such hold")
+    if hold["released_at"] is not None:
+        raise ApiError(409, "ALREADY_RELEASED", "this hold was already released")
+    with conn:
+        released = db.release_hold(conn, hold_id, g.user["id"])
+    if not released:   # someone else released it between our check and our UPDATE
+        raise ApiError(409, "ALREADY_RELEASED", "this hold was already released")
+    return jsonify(hold_to_dict(db.get_hold(conn, hold_id)))
+
+
+# ----------------------------------------------------------------- imports
+
+@api.get("/imports")
+@require_roles("staff")
+def list_imports():
+    check_query_params(("limit",))
+    limit = query_int("limit", IMPORTS_DEFAULT_LIMIT, 1, IMPORTS_MAX_LIMIT)
+    runs = [import_run_to_dict(row) for row in db.list_import_runs(get_db(), limit)]
+    return jsonify({"count": len(runs), "imports": runs})
 
 
 def create_app(db_path=None, user_limiter=None, ip_limiter=None):

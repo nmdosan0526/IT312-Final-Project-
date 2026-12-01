@@ -260,6 +260,11 @@ def add_hold(conn, student_id, office, reason, placed_by):
     return cur.lastrowid
 
 
+def get_hold(conn, hold_id):
+    """One hold (active or released) by its id, or None."""
+    return conn.execute("SELECT * FROM holds WHERE id = ?", (hold_id,)).fetchone()
+
+
 def release_hold(conn, hold_id, released_by):
     """Soft release: the row stays for audit. Returns True if an active hold was released."""
     cur = conn.execute(
@@ -357,6 +362,13 @@ def finish_import_run(conn, run_id, status, total, accepted, rejected, message=N
         """,
         (now_iso(), status, total, accepted, rejected, message, run_id),
     )
+
+
+def list_import_runs(conn, limit=20):
+    """Newest import runs first. `limit` is bound as a parameter."""
+    return conn.execute(
+        "SELECT * FROM import_runs ORDER BY id DESC LIMIT ?", (int(limit),)
+    ).fetchall()
 
 
 def add_reject(conn, run_id, source, record_ref, reasons, raw_record):
