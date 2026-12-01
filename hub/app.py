@@ -1,21 +1,28 @@
-"""Flask app for the DNSC e-Clearance Hub REST API (R7, R11, R12, R13, R16).
+"""Flask app for the DNSC e-Clearance Hub REST API (R5, R6, R7, R11, R12, R13, R16).
 
 Step 5.1a: app factory, one error format, body limit, JSON field checks, role
 decorator, GET /health, POST /auth/login, POST /auth/logout.
 Step 5.1b: GET clearance, POST holds, POST release, GET imports.
-Step 5.1c (next): GET deadline, POST sync/registrar.
+Step 5.1c: GET deadline, POST sync/registrar.
 
 Data-flow rule: clients reach data ONLY through this API. All SQL stays in hub/db.py.
+Only /deadline and /sync/registrar talk to the outside world.
 """
 import functools
 import os
 import re
 import sqlite3
+import threading
+import time
+from datetime import date
 
 from flask import Blueprint, Flask, current_app, g, jsonify, request
 from werkzeug.exceptions import HTTPException, MethodNotAllowed
 
-from hub import clearance, db, security
+from clients.holidays_client import (MAX_WORKING_DAYS, HolidayCalendar, HolidaysClient,
+                                     HolidaysError, calculate_deadline, parse_date)
+from clients.registrar_client import RegistrarClient, RegistrarError
+from hub import clearance, db, registrar_sync, security
 from hub.ratelimit import FailureLimiter
 
 API_PREFIX = "/api/v1"
@@ -32,6 +39,14 @@ HOLD_ID_RE = re.compile(r"[0-9]{1,9}")   # D103
 QUERY_INT_RE = re.compile(r"[0-9]{1,6}")
 IMPORTS_DEFAULT_LIMIT = 20          # D104
 IMPORTS_MAX_LIMIT = 100
+
+# D107: start year limited so start + 366 working days never leaves the 2000-2100 holiday range.
+DEADLINE_MIN_START = date(2000, 1, 1)
+DEADLINE_MAX_START = date(2098, 12, 31)
+
+SYNC_MAX_ATTEMPTS = 2               # D88, D109: lowered from the client's default of 4
+SYNC_MAX_TOTAL_WAIT = 10.0          # D110: seconds of Retry-After waiting allowed per sync
+SYNC_RETRY_AFTER = "10"             # D111
 
 _HTTP_ERRORS = {
     400: ("BAD_REQUEST", "bad request"),
@@ -114,7 +129,8 @@ def check_query_params(allowed):
 
 
 def query_int(name, default, low, high):
-    """Strict whole-number query parameter: digits only, given once, within low..high."""
+    """Strict whole-number query parameter: digits only, given once, within low..high.
+    Returns `default` when the parameter is absent."""
     values = request.args.getlist(name)
     if not values:
         return default
@@ -165,6 +181,40 @@ def import_run_to_dict(row):
         "records_rejected": row["records_rejected"],
         "message": None if message is None else security.mask_ids_in_text(message),
     }
+
+
+def make_budgeted_sleep(total_seconds, sleeper=time.sleep):
+    """A sleep() that stops waiting once `total_seconds` have been used up (D110).
+
+    The Registrar client calls this between 503 retries. When the budget is gone the wait
+    is 0, so the remaining attempts finish immediately and the request ends quickly.
+    """
+    remaining = [float(total_seconds)]
+
+    def budgeted_sleep(seconds):
+        wait = min(float(seconds), remaining[0])
+        if wait > 0:
+            remaining[0] -= wait
+            sleeper(wait)
+
+    return budgeted_sleep
+
+
+def default_registrar_client():
+    """Fresh Registrar client for one sync: few attempts, limited total waiting (D109, D110)."""
+    return RegistrarClient(max_attempts=SYNC_MAX_ATTEMPTS, sleep=make_budgeted_sleep(SYNC_MAX_TOTAL_WAIT))
+
+
+def registrar_failure(exc):
+    """Turn a RegistrarError into an ApiError. Only the short code is shown (D111, R13)."""
+    current_app.logger.warning("Registrar sync failed: %s", exc.code)
+    if exc.code in ("UNAVAILABLE", "CONNECTION"):
+        return ApiError(503, "UPSTREAM_UNAVAILABLE",
+                        "the Registrar API is not available right now; try again later",
+                        {"Retry-After": SYNC_RETRY_AFTER})
+    if exc.code == "CONFIG":
+        return ApiError(500, "SYNC_NOT_CONFIGURED", "the Hub is not configured to reach the Registrar")
+    return ApiError(502, "UPSTREAM_ERROR", f"the Registrar answered in an unexpected way ({exc.code})")
 
 
 api = Blueprint("api", __name__)
@@ -296,8 +346,70 @@ def list_imports():
     return jsonify({"count": len(runs), "imports": runs})
 
 
-def create_app(db_path=None, user_limiter=None, ip_limiter=None):
-    """Build the Flask app. Tests pass a temp db_path and their own limiters (D91)."""
+# ---------------------------------------------------------------- deadline
+
+@api.get("/deadline")
+@require_roles("student", "staff")
+def deadline():
+    """Working-day deadline (R6): start day not counted, weekends and PH holidays skipped (D49)."""
+    check_query_params(("start", "days"))
+    starts = request.args.getlist("start")
+    if not starts:
+        raise ApiError(400, "MISSING_PARAM", "start is required (YYYY-MM-DD)")
+    if len(starts) > 1:
+        raise ApiError(400, "BAD_PARAM", "start must be given once")
+    try:
+        start = parse_date(starts[0])
+    except ValueError:
+        raise ApiError(400, "BAD_PARAM", "start must look like 2026-11-27")
+    if not DEADLINE_MIN_START <= start <= DEADLINE_MAX_START:
+        raise ApiError(400, "BAD_PARAM", "start must be between 2000-01-01 and 2098-12-31")
+    days = query_int("days", None, 0, MAX_WORKING_DAYS)
+    if days is None:
+        raise ApiError(400, "MISSING_PARAM", f"days is required (0 to {MAX_WORKING_DAYS})")
+
+    calendar = HolidayCalendar(current_app.extensions["hub_holidays_client"])
+    try:
+        result = calculate_deadline(start, days, calendar)
+    except HolidaysError as exc:
+        current_app.logger.warning("Holiday data failed: %s", exc.code)
+        raise ApiError(503, "UPSTREAM_UNAVAILABLE", "holiday data is not available right now")
+    except ValueError:
+        raise ApiError(400, "BAD_PARAM", "start or days is not valid")
+    return jsonify(result)   # includes skipped, data_sources and warnings (D50)
+
+
+# ----------------------------------------------------------- registrar sync
+
+@api.post("/sync/registrar")
+@require_roles("staff")
+def sync_registrar():
+    """Fetch the whole student list from the Registrar API and upsert it (R5, R9)."""
+    if request.get_data():
+        raise ApiError(400, "UNEXPECTED_BODY", "this endpoint takes no request body")
+    lock = current_app.extensions["hub_sync_lock"]
+    if not lock.acquire(blocking=False):
+        raise ApiError(409, "SYNC_IN_PROGRESS", "another Registrar sync is already running")
+    try:
+        try:
+            client = current_app.extensions["hub_registrar_factory"]()
+            try:
+                students = client.fetch_all_students()
+            finally:
+                close = getattr(client, "close", None)
+                if close is not None:
+                    close()
+        except RegistrarError as exc:
+            raise registrar_failure(exc)
+        summary = registrar_sync.sync_students(get_db(), students)
+    finally:
+        lock.release()
+    return jsonify(summary)
+
+
+def create_app(db_path=None, user_limiter=None, ip_limiter=None,
+               holidays_client=None, registrar_client_factory=None):
+    """Build the Flask app. Tests pass a temp db_path, their own limiters and fake clients (D91, D108)."""
     if not os.environ.get("HUB_SECRET_KEY"):
         raise RuntimeError("HUB_SECRET_KEY is not set. Add it to your local .env file.")
     path = str(db_path or db.get_db_path())
@@ -311,6 +423,12 @@ def create_app(db_path=None, user_limiter=None, ip_limiter=None):
         user_limiter or FailureLimiter(LOGIN_MAX_FAILURES_PER_USER, LOGIN_WINDOW_SECONDS),
         ip_limiter or FailureLimiter(LOGIN_MAX_FAILURES_PER_IP, LOGIN_WINDOW_SECONDS),
     )
+    # One holidays client per app so its memory cache is shared (D108). A bad HOLIDAYS_BASE_URL
+    # fails here, at startup, not in the middle of a request.
+    app.extensions["hub_holidays_client"] = holidays_client if holidays_client is not None else HolidaysClient()
+    # The Registrar client is built per sync (D114), so a missing key shows up as 500 SYNC_NOT_CONFIGURED.
+    app.extensions["hub_registrar_factory"] = registrar_client_factory or default_registrar_client
+    app.extensions["hub_sync_lock"] = threading.Lock()   # D112
 
     conn = db.connect(path)
     try:
