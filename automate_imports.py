@@ -14,6 +14,8 @@ Usage (project root, venv active):
 
 Exit codes: 0 all good / nothing to do, 1 a file was rejected, left or crashed,
             2 configuration problem, 3 another run is active.
+
+csv_safe and masked_raw are defined once, in hub/reports.py (D124), and shared with the API exports.
 """
 import argparse
 import csv
@@ -29,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from hub import db, security
+from hub.reports import csv_safe, masked_raw   # single definitions (D124)
 from importers import writer
 
 ROOT = Path(__file__).resolve().parent
@@ -78,27 +81,6 @@ def clean_text(value, limit):
     text = "" if value is None else str(value)
     text = "".join(ch if ch.isprintable() else "?" for ch in text)
     return text[:limit]
-
-
-def csv_safe(text):
-    """Stop spreadsheet formula injection: a leading = + - @ (or tab/CR) gets a ' in front."""
-    text = str(text)
-    if text and text[0] in "=+-@\t\r":
-        return "'" + text
-    return text
-
-
-def masked_raw(raw_json):
-    """Mask the student number field directly (handles malformed IDs), then any well-formed ID in the text."""
-    try:
-        data = json.loads(raw_json)
-    except ValueError:
-        return security.mask_ids_in_text(raw_json)
-    if isinstance(data, dict):
-        for key in ("studentNo", "StudentNo", "student_id"):
-            if isinstance(data.get(key), str):
-                data[key] = security.mask_student_id(data[key])
-    return security.mask_ids_in_text(json.dumps(data, ensure_ascii=False))
 
 
 def disposition(result):
