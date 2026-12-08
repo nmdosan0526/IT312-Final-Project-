@@ -16,8 +16,9 @@ import sqlite3
 import threading
 import time
 from datetime import date
+from pathlib import Path
 
-from flask import Blueprint, Flask, Response, current_app, g, jsonify, request
+from flask import Blueprint, Flask, Response, current_app, g, jsonify, request, send_from_directory
 from werkzeug.exceptions import HTTPException, MethodNotAllowed
 
 from clients.holidays_client import (MAX_WORKING_DAYS, HolidayCalendar, HolidaysClient,
@@ -531,4 +532,29 @@ def create_app(db_path=None, user_limiter=None, ip_limiter=None,
         return error_response(500, "INTERNAL", "internal server error")
 
     app.register_blueprint(api, url_prefix=API_PREFIX)
+
+    # Serve UI from public/ folder (same origin, no CORS)
+    PUBLIC_DIR = Path(__file__).resolve().parent.parent / 'public'
+
+    @app.get('/')
+    def serve_ui():
+        return send_from_directory(PUBLIC_DIR, 'index.html')
+
+    @app.get('/<path:path>')
+    def serve_static(path):
+        return send_from_directory(PUBLIC_DIR, path)
+
     return app
+
+
+if __name__ == "__main__":
+    import os
+    from dotenv import load_dotenv
+    from pathlib import Path
+
+    # Load .env from project root
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+    app = create_app()
+    port = int(os.environ.get("HUB_PORT", "8000"))
+    app.run(host="127.0.0.1", port=port, debug=True)

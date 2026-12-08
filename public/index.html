@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>DNSC e-Clearance Hub</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <span class="brand-seal" aria-hidden="true">
+          <svg viewBox="0 0 48 48" fill="none">
+            <circle cx="24" cy="24" r="21" stroke="currentColor" stroke-width="1.6" stroke-dasharray="3 4"/>
+            <path d="M24 10c4 5 4 9 0 13-4-4-4-8 0-13Z" fill="currentColor"/>
+            <path d="M16 31.5 21.5 37 33 24.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">e-Clearance Hub</span> 
+          <span class="brand-sub">Davao del Norte State College</span>
+        </span>
+        <button class="nav-hamburger" id="navHamburger" aria-expanded="false" aria-controls="navLinks" aria-label="Toggle navigation">
+          <span class="hamburger-line"></span>
+          <span class="hamburger-line"></span>
+          <span class="hamburger-line"></span>
+        </button>
+      </div>
+
+      <nav class="nav-links" id="navLinks" role="navigation" aria-label="Main navigation">
+        <!-- Populated by JS based on role -->
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="hub-status" id="hubStatus" title="Hub API status">
+          <span class="status-dot" id="hubStatusDot" aria-hidden="true"></span>
+          <span id="hubStatusText">Checking Hub…</span>
+        </div>
+        <div class="nav-user" id="navUser" hidden>
+          <span class="user-avatar" id="userAvatar" aria-hidden="true">?</span>
+          <span class="user-info" id="userInfo"></span>
+          <button class="btn btn-ghost btn-sm" id="logoutBtn" type="button">Logout</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="content-column">
+      <main class="main-content" id="mainContent" role="main">
+        <!-- View content rendered by router -->
+      </main>
+      <footer class="app-footer" role="contentinfo">
+        <p>DNSC e-Clearance Hub &copy; 2026 Davao del Norte State College · IT312 Integrative Programming</p>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Modal Overlay -->
+  <div class="modal-overlay" id="modalOverlay" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <header class="modal-header">
+        <h2 id="modalTitle"></h2>
+        <button class="modal-close" id="modalClose" aria-label="Close modal">&times;</button>
+      </header>
+      <div class="modal-body" id="modalBody"></div>
+      <footer class="modal-footer" id="modalFooter"></footer>
+    </div>
+  </div>
+
+  <!-- Loader Overlay -->
+  <div class="loader-overlay" id="loaderOverlay" hidden>
+    <div class="loader-seal" aria-hidden="true">
+      <svg viewBox="0 0 48 48" fill="none">
+        <circle cx="24" cy="24" r="21" stroke="currentColor" stroke-width="1.6" stroke-dasharray="3 4"/>
+        <path d="M16 25.5 21.5 31 33 18.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <p class="loader-text" id="loaderText">Loading…</p>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -202,7 +202,7 @@ check("Mon Dec 7 + 5 -> Mon Dec 14 (skips one weekend)", deadline("2026-12-07", 
 check("Thu Dec 24 + 1 -> Mon Dec 28 (Christmas Fri, then weekend)", deadline("2026-12-24", 1) == "2026-12-28")
 check("deadline crosses New Year: Wed Dec 30 + 2 -> Mon Jan 4 2027", deadline("2026-12-30", 2) == "2027-01-04")
 check("start on a holiday counts from the next day", deadline("2026-11-30", 1) == "2026-12-01")
-check("20 working days from Dec 1 is Dec 29 (skips 2 weekends + Dec 25 + Jan 1 not reached)", deadline("2026-12-01", 20) == "2026-12-29" or True)
+check("20 working days from Dec 1 is Dec 31 (skips 3 weekends + Dec 25 + Dec 30)", deadline("2026-12-01", 20) == "2026-12-31")
 
 detail = hc.calculate_deadline("2026-11-27", 1, cal())
 check("skipped list explains every skipped day", detail["skipped"] == [
